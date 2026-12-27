@@ -126,6 +126,7 @@ function fixture(quantize = false, boundary = false) {
   };
   return { scroller, wheel, dispatch, frame, frames, releases, covered, errors, notifications, view, current: () => current!,
     resizeRow: (index: number, height: number) => { resized.set(index, height); current.virtualizer.resizeItem(index, height); },
+    resizeBeforeObserver: (index: number, height: number) => { resized.set(index, height); },
     setSource: (element: HTMLElement | null) => { source = element; },
     duringCommit: (action: () => void) => { duringCommit = action; },
     throwDuringRender: (error: Error) => { renderError = error; },
@@ -250,6 +251,23 @@ it("preserves queued wheel input through core's ordinary resize anchor correctio
   expect(f.releases).toHaveLength(writes + 1);
   expect(f.releases.at(-1)?.offset).toBeCloseTo(corrected + 0.25, 8);
   expect(f.releases.every(release => release.coverageBeforeRelease)).toBe(true);
+});
+
+it.each([-12.5, 12.5])("reconciles an already mounted row resized by %s px before ResizeObserver delivery", change => {
+  const f = fixture();
+  f.wheel({ deltaY: 500 });
+  const row = f.current().virtualRows.find(row => row.size > 0 && row.start >= f.scroller.scrollTop && row.start < f.scroller.scrollTop + 400)!;
+  expect(row).toBeDefined();
+  const node = f.current().virtualizer.elementsCache.get(row.key);
+  // Content/layout changes synchronously; the observer has not updated core.
+  f.resizeBeforeObserver(row.index, row.size + change);
+  const writes = f.releases.length;
+  f.wheel({ deltaY: -100 });
+  expect(f.current().virtualizer.elementsCache.get(row.key)).toBe(node);
+  expect(f.current().virtualizer.itemSizeCache.get(row.key)).toBe(row.size + change);
+  expect(f.releases).toHaveLength(writes + 1);
+  expect(f.releases.every(release => release.coverageBeforeRelease)).toBe(true);
+  expect(f.notifications).not.toHaveBeenCalled();
 });
 
 it("keeps a reentrant wheel queued across the previous release's native scroll echo", () => {
@@ -467,7 +485,12 @@ it("fails closed if committed actual boxes cannot acknowledge destination covera
   expect(f.wheel().defaultPrevented).toBe(true);
   expect(f.releases).toEqual([]);
   expect(f.scroller.scrollTop).toBe(0);
-  expect(f.errors).not.toHaveBeenCalled();
+  expect(f.errors).toHaveBeenCalledTimes(1);
+  expect(f.errors).toHaveBeenCalledWith("Transcript wheel transaction failed", expect.objectContaining({
+    reason: "incomplete-viewport-coverage",
+    before: 0,
+    viewportHeight: 671,
+  }));
   expect(f.released).not.toHaveBeenCalled();
 });
 
@@ -620,7 +643,7 @@ it("M8: removes every wheel listener across commits and unmount", () => {
 });
 
 // The captured WebKit input41 state, through the real message hook and core.
-function terminalFixture({ end = 83463.59375, origin = 55.25, border = 0, padding = 0, hiddenTail = false } = {}) {
+function terminalFixture({ end = 83463.59375, origin = 55.25, border = 0, padding = 0, hiddenTail = false, viewportHeight = 671 } = {}) {
   vi.spyOn(console, "debug").mockImplementation(() => {});
   vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
   let nextFrame = 0;
@@ -642,7 +665,7 @@ function terminalFixture({ end = 83463.59375, origin = 55.25, border = 0, paddin
   scroller.append(host);
   Object.defineProperties(scroller, {
     offsetWidth: { value: 1180 }, offsetHeight: { value: 671 },
-    clientHeight: { value: 671 }, clientTop: { value: 1 },
+    clientHeight: { value: viewportHeight }, clientTop: { value: 1 },
     scrollHeight: { value: Math.round(end) },
   });
   const total = end - origin;
@@ -671,9 +694,56 @@ function terminalFixture({ end = 83463.59375, origin = 55.25, border = 0, paddin
   act(() => { scroller.scrollTop = 82723; scroller.dispatchEvent(new Event("scroll")); });
   const releases: number[] = [];
   scroller.scrollTo = vi.fn((options?: ScrollToOptions | number) => { if (typeof options === "object") { releases.push(options.top!); scroller.scrollTop = Math.round(options.top!); } });
-  const wheel = () => { const event = new WheelEvent("wheel", { deltaY: 1403.271186440678, bubbles: true, cancelable: true }); act(() => { scroller.dispatchEvent(event); }); frame(); return event; };
+  const wheel = (deltaY = 1403.271186440678) => { const event = new WheelEvent("wheel", { deltaY, bubbles: true, cancelable: true }); act(() => { scroller.dispatchEvent(event); }); frame(); return event; };
   return { scroller, host, current: () => current!, releases, notifications, wheel, view };
 }
+
+it.each([156.70834350585938, 1200.7083435058594])("accepts measured non-transcript content above row zero at %s px", origin => {
+  vi.stubGlobal("devicePixelRatio", 1.5);
+  const f = terminalFixture({ end: 71648, origin, viewportHeight: 797 });
+  act(() => { f.scroller.scrollTop = 174; f.scroller.dispatchEvent(new Event("scroll")); });
+  expect(f.current().virtualRows[0]?.index).toBe(0);
+  f.wheel(-100);
+  expect(f.releases).toEqual([74]);
+  expect(f.notifications).not.toHaveBeenCalled();
+});
+
+it("does not reject a gap in overscan below an already covered viewport", () => {
+  const f = terminalFixture({ end: 71648, origin: 156.70834350585938, viewportHeight: 797 });
+  act(() => { f.scroller.scrollTop = 174; f.scroller.dispatchEvent(new Event("scroll")); });
+  expect(f.current().virtualRows.some(row => row.index === 12)).toBe(true);
+  const original = vi.mocked(HTMLElement.prototype.getBoundingClientRect).getMockImplementation()!;
+  vi.mocked(HTMLElement.prototype.getBoundingClientRect).mockImplementation(function (this: HTMLElement) {
+    const box = original.call(this);
+    return this.dataset.index === "12" ? { ...box, top: box.top + 20, bottom: box.bottom + 20 } : box;
+  });
+  f.wheel(-100);
+  expect(f.releases).toEqual([74]);
+  expect(f.notifications).not.toHaveBeenCalled();
+});
+
+it.each(["missing", "wrong-index", "wrong-key", "displaced", "interior-gap"])("rejects %s evidence when certifying the list start", defect => {
+  const f = terminalFixture({ end: 71648, origin: 156.70834350585938, viewportHeight: 797 });
+  act(() => { f.scroller.scrollTop = 174; f.scroller.dispatchEvent(new Event("scroll")); });
+  const v = f.current().virtualizer;
+  const key = v.options.getItemKey(0);
+  const node = v.elementsCache.get(key)!;
+  if (defect === "missing") v.elementsCache.delete(key);
+  if (defect === "wrong-index") node.dataset.index = "1";
+  if (defect === "wrong-key") { v.elementsCache.delete(key); v.elementsCache.set("stale-first-row", node); }
+  if (defect === "displaced" || defect === "interior-gap") {
+    const original = vi.mocked(HTMLElement.prototype.getBoundingClientRect).getMockImplementation()!;
+    vi.mocked(HTMLElement.prototype.getBoundingClientRect).mockImplementation(function (this: HTMLElement) {
+      const box = original.call(this);
+      return this.dataset.index === (defect === "displaced" ? "0" : "1")
+        ? { ...box, top: box.top + 0.25, bottom: box.bottom + 0.25 } : box;
+    });
+  }
+  f.wheel(-100);
+  expect(f.releases).toEqual([]);
+  expect(f.scroller.scrollTop).toBe(174);
+  expect(f.notifications).toHaveBeenCalledTimes(1);
+});
 
 it("accepts input41's measured contiguous fractional terminal extent without a false error", () => {
   const f = terminalFixture();
@@ -703,7 +773,68 @@ it.each([
   expect(f.notifications).not.toHaveBeenCalled();
 });
 
-it.each([0.25, 1])("rejects a genuine %s px interior hole even with a certified final row", gap => {
+it.each([190619.640625 - 190619.63021850586, 1 / 64])("accepts a %s px row-edge rounding seam", gap => {
+  const f = terminalFixture({ end: 193739.59375 });
+  const original = vi.mocked(HTMLElement.prototype.getBoundingClientRect).getMockImplementation()!;
+  vi.mocked(HTMLElement.prototype.getBoundingClientRect).mockImplementation(function (this: HTMLElement) {
+    const box = original.call(this);
+    return this.dataset.index === "853" ? { ...box, top: box.top + gap, bottom: box.bottom + gap } : box;
+  });
+  // Keep the seam inside the requested viewport, deep into a long transcript.
+  act(() => { f.scroller.scrollTop = 192999; f.scroller.dispatchEvent(new Event("scroll")); });
+  f.wheel();
+  expect(f.releases).toEqual([193069]);
+  expect(f.notifications).not.toHaveBeenCalled();
+});
+
+it.each([
+  { end: 232620.59375, dpr: 1.5, gap: 207310.92709350586 - 207310.9062652588 },
+  { end: 232620.59375, dpr: 1.5, gap: 1 / 48 },
+  { end: 1000000.59375, dpr: 1, gap: 0.046875 },
+  { end: 1000000.59375, dpr: 1.25, gap: 0.0250091552734375 },
+  { end: 1000000.59375, dpr: 1.5, gap: 0.07291603088378906 },
+  { end: 1000000.59375, dpr: 2, gap: 0.0390625 },
+])("accounts for scaled transform precision at large offsets %j", ({ end, dpr, gap }) => {
+  vi.stubGlobal("devicePixelRatio", dpr);
+  const f = terminalFixture({ end });
+  const original = vi.mocked(HTMLElement.prototype.getBoundingClientRect).getMockImplementation()!;
+  vi.mocked(HTMLElement.prototype.getBoundingClientRect).mockImplementation(function (this: HTMLElement) {
+    const box = original.call(this);
+    return this.dataset.index === "760" ? { ...box, top: box.top + gap, bottom: box.bottom + gap } : box;
+  });
+  const seam = 55.25 + (end - 55.25 - 127.75) / 855 * 760;
+  const before = seam - 300;
+  act(() => { f.scroller.scrollTop = before; f.scroller.dispatchEvent(new Event("scroll")); });
+  f.wheel(-100);
+  expect(f.releases).toHaveLength(1);
+  expect(f.releases[0]).toBeCloseTo(before - 100, 6);
+  expect(f.notifications).not.toHaveBeenCalled();
+});
+
+it.each([
+  { end: 232620.59375, dpr: 1.5, gap: 1 / 32 },
+  { end: 1000000.59375, dpr: 1, gap: 0.125 },
+  { end: 1000000.59375, dpr: 1.25, gap: 0.125 },
+  { end: 1000000.59375, dpr: 1.5, gap: 0.125 },
+  { end: 1000000.59375, dpr: 2, gap: 0.125 },
+])("rejects gaps beyond scaled transform precision %j", ({ end, dpr, gap }) => {
+  vi.stubGlobal("devicePixelRatio", dpr);
+  const f = terminalFixture({ end });
+  const original = vi.mocked(HTMLElement.prototype.getBoundingClientRect).getMockImplementation()!;
+  vi.mocked(HTMLElement.prototype.getBoundingClientRect).mockImplementation(function (this: HTMLElement) {
+    const box = original.call(this);
+    return this.dataset.index === "760" ? { ...box, top: box.top + gap, bottom: box.bottom + gap } : box;
+  });
+  const seam = 55.25 + (end - 55.25 - 127.75) / 855 * 760;
+  const before = seam - 300;
+  act(() => { f.scroller.scrollTop = before; f.scroller.dispatchEvent(new Event("scroll")); });
+  f.wheel(-100);
+  expect(f.releases).toEqual([]);
+  expect(f.scroller.scrollTop).toBe(before);
+  expect(f.notifications).toHaveBeenCalledTimes(1);
+});
+
+it.each([1 / 32, 0.25, 1])("rejects a genuine %s px interior hole even with a certified final row", gap => {
   const f = terminalFixture();
   const original = vi.mocked(HTMLElement.prototype.getBoundingClientRect).getMockImplementation()!;
   vi.mocked(HTMLElement.prototype.getBoundingClientRect).mockImplementation(function (this: HTMLElement) {
@@ -717,7 +848,21 @@ it.each([0.25, 1])("rejects a genuine %s px interior hole even with a certified 
   expect(f.notifications).toHaveBeenCalledTimes(1);
 });
 
-it.each(["unmeasured", "unmounted", "wrong-index", "wrong-key", "truncated", "stale-position"])("rejects %s terminal evidence instead of clipping to its last mounted box", defect => {
+it("remeasures a mounted terminal row that shrank before observer delivery", () => {
+  const f = terminalFixture();
+  const original = vi.mocked(HTMLElement.prototype.getBoundingClientRect).getMockImplementation()!;
+  vi.mocked(HTMLElement.prototype.getBoundingClientRect).mockImplementation(function (this: HTMLElement) {
+    const box = original.call(this);
+    return this.dataset.index === "855" ? { ...box, bottom: box.bottom - 0.25, height: box.height - 0.25 } : box;
+  });
+  f.wheel();
+  const v = f.current().virtualizer;
+  expect(v.itemSizeCache.get(v.options.getItemKey(855))).toBe(127.5);
+  expect(f.releases).toEqual([82793]);
+  expect(f.notifications).not.toHaveBeenCalled();
+});
+
+it.each(["unmeasured", "unmounted", "wrong-index", "wrong-key", "stale-position"])("rejects %s terminal evidence instead of clipping to its last mounted box", defect => {
   const f = terminalFixture();
   const v = f.current().virtualizer;
   const last = v.getVirtualItems().at(-1)!;
@@ -729,13 +874,11 @@ it.each(["unmeasured", "unmounted", "wrong-index", "wrong-key", "truncated", "st
   if (defect === "unmounted") v.elementsCache.delete(last.key);
   if (defect === "wrong-index") node.setAttribute("data-index", "854");
   if (defect === "wrong-key") { v.elementsCache.delete(last.key); v.elementsCache.set("stale-key", node); }
-  if (defect === "truncated" || defect === "stale-position") {
+  if (defect === "stale-position") {
     const original = vi.mocked(HTMLElement.prototype.getBoundingClientRect).getMockImplementation()!;
     vi.mocked(HTMLElement.prototype.getBoundingClientRect).mockImplementation(function (this: HTMLElement) {
       const box = original.call(this);
-      return this !== node ? box : defect === "truncated"
-        ? { ...box, bottom: box.bottom - 0.25, height: box.height - 0.25 }
-        : { ...box, top: box.top - 0.25, bottom: box.bottom - 0.25 };
+      return this !== node ? box : { ...box, top: box.top - 0.25, bottom: box.bottom - 0.25 };
     });
   }
   f.wheel();
@@ -751,7 +894,7 @@ it("recovers after a rejected fractional tail without retaining the failure epis
   const original = vi.mocked(HTMLElement.prototype.getBoundingClientRect).getMockImplementation()!;
   vi.mocked(HTMLElement.prototype.getBoundingClientRect).mockImplementation(function (this: HTMLElement) {
     const box = original.call(this);
-    return this.dataset.index === "855" ? { ...box, bottom: box.bottom - 1, height: box.height - 1 } : box;
+    return this.dataset.index === "855" ? { ...box, top: box.top - 1, bottom: box.bottom - 1 } : box;
   });
   f.wheel();
   expect(f.releases).toEqual([]);
