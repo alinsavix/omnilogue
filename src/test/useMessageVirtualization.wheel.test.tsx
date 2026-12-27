@@ -643,7 +643,7 @@ it("M8: removes every wheel listener across commits and unmount", () => {
 });
 
 // The captured WebKit input41 state, through the real message hook and core.
-function terminalFixture({ end = 83463.59375, origin = 55.25, border = 0, padding = 0, hiddenTail = false, viewportHeight = 671 } = {}) {
+function terminalFixture({ end = 83463.59375, origin = 55.25, border = 0, padding = 0, hiddenTail = false, viewportHeight = 671, messageCount = 855, scrollExtent = Math.round(end) } = {}) {
   vi.spyOn(console, "debug").mockImplementation(() => {});
   vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
   let nextFrame = 0;
@@ -666,31 +666,31 @@ function terminalFixture({ end = 83463.59375, origin = 55.25, border = 0, paddin
   Object.defineProperties(scroller, {
     offsetWidth: { value: 1180 }, offsetHeight: { value: 671 },
     clientHeight: { value: viewportHeight }, clientTop: { value: 1 },
-    scrollHeight: { value: Math.round(end) },
+    scrollHeight: { value: scrollExtent },
   });
   const total = end - origin;
-  const rowHeight = (total - 127.75) / (hiddenTail ? 854 : 855);
+  const rowHeight = (total - 127.75) / (hiddenTail ? messageCount - 1 : messageCount);
   const rect = (top: number, height: number) => ({ x: 260, y: top, top, bottom: top + height, left: 260, right: 1440, width: 1180, height, toJSON() {} });
   vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
     const viewportTop = 201.25;
     if (this === scroller) return rect(viewportTop - 1, 672.75);
     if (this === host) return rect(viewportTop + origin - border - scroller.scrollTop, total + padding + border);
     const index = Number(this.dataset.index);
-    const height = hiddenTail && index === 855 ? 0 : index === (hiddenTail ? 854 : 855) ? 127.75 : rowHeight;
+    const height = hiddenTail && index === messageCount ? 0 : index === (hiddenTail ? messageCount - 1 : messageCount) ? 127.75 : rowHeight;
     const translate = Number(this.style.transform.match(/translateY\(([-\d.]+)px\)/)?.[1] ?? 0);
     return rect(viewportTop + origin + translate - scroller.scrollTop, height);
   });
-  const messages = Array.from({ length: 855 }, (_, i) => ({ uuid: `terminal-${i}`, type: "assistant", timestamp: "2026-06-30T00:00:00Z", content: [{ type: "tool_use", id: `terminal-tool-${i}`, name: "Read", input: { file_path: "a".repeat(3000) } }] })) as ClaudeMessage[];
+  const messages = Array.from({ length: messageCount }, (_, i) => ({ uuid: `terminal-${i}`, type: "assistant", timestamp: "2026-06-30T00:00:00Z", content: [{ type: "tool_use", id: `terminal-tool-${i}`, name: "Read", input: { file_path: "a".repeat(3000) } }] })) as ClaudeMessage[];
   // Keep the fixture's grouping owner stable across the transaction's renders.
   const options = { messages, agentTaskGroups: new Map(), agentTaskMemberUuids: new Set<string>(), agentProgressGroups: new Map(), agentProgressMemberUuids: new Set<string>(), taskOperationGroups: new Map(), taskOperationMemberUuids: new Set<string>(), getScrollElement: () => scroller, scrollMargin: 56 };
   let current: ReturnType<typeof useMessageVirtualization>;
   function Harness() {
     current = useMessageVirtualization(options);
-    return <>{current.virtualRows.map(row => <div key={row.key} data-index={row.index} ref={current.virtualizer.measureElement} aria-hidden={hiddenTail && row.index === 855 ? "true" : undefined} style={{ position: "absolute", top: 0, transform: `translateY(${row.start - 56}px)` }} />)}</>;
+    return <>{current.virtualRows.map(row => <div key={row.key} data-index={row.index} ref={current.virtualizer.measureElement} aria-hidden={hiddenTail && row.index === messageCount ? "true" : undefined} style={{ position: "absolute", top: 0, transform: `translateY(${row.start - 56}px)` }} />)}</>;
   }
   const view = render(<Harness />, { container: host });
   // Seed the exact already-measured state at the failing real input, not an estimate.
-  act(() => { for (let i = 0; i < 856; i++) current.virtualizer.resizeItem(i, hiddenTail && i === 855 ? 0 : i === (hiddenTail ? 854 : 855) ? 127.75 : rowHeight); });
+  act(() => { for (let i = 0; i <= messageCount; i++) current.virtualizer.resizeItem(i, hiddenTail && i === messageCount ? 0 : i === (hiddenTail ? messageCount - 1 : messageCount) ? 127.75 : rowHeight); });
   act(() => { scroller.scrollTop = 82723; scroller.dispatchEvent(new Event("scroll")); });
   const releases: number[] = [];
   scroller.scrollTo = vi.fn((options?: ScrollToOptions | number) => { if (typeof options === "object") { releases.push(options.top!); scroller.scrollTop = Math.round(options.top!); } });
@@ -706,6 +706,30 @@ it.each([156.70834350585938, 1200.7083435058594])("accepts measured non-transcri
   f.wheel(-100);
   expect(f.releases).toEqual([74]);
   expect(f.notifications).not.toHaveBeenCalled();
+});
+
+it.each([156.70834350585938, 600])("accepts complete short lists below an authenticated origin of %s px", origin => {
+  const f = terminalFixture({ end: origin + 400, origin, viewportHeight: 900, messageCount: 4, scrollExtent: 1400 });
+  act(() => { f.scroller.scrollTop = 174; f.scroller.dispatchEvent(new Event("scroll")); });
+  expect(f.current().virtualRows.map(row => row.index)).toEqual([0, 1, 2, 3, 4]);
+  f.wheel(-100);
+  expect(f.releases).toEqual([74]);
+  expect(f.notifications).not.toHaveBeenCalled();
+});
+
+it.each([2, 4])("requires visible row %s after authenticating a short list below a tall header", missingIndex => {
+  const f = terminalFixture({ end: 1000, origin: 600, viewportHeight: 900, messageCount: 4, scrollExtent: 1400 });
+  act(() => { f.scroller.scrollTop = 174; f.scroller.dispatchEvent(new Event("scroll")); });
+  const v = f.current().virtualizer;
+  expect(v.getTotalSize()).toBe(400);
+  const node = v.elementsCache.get(v.options.getItemKey(missingIndex))!;
+  expect(node.isConnected).toBe(true);
+  // Keep the real row's layout, but remove its evidence from the coverage scan.
+  v.elementsCache.delete(v.options.getItemKey(missingIndex));
+  f.wheel(-100);
+  expect(f.releases).toEqual([]);
+  expect(f.scroller.scrollTop).toBe(174);
+  expect(f.notifications).toHaveBeenCalledTimes(1);
 });
 
 it("does not reject a gap in overscan below an already covered viewport", () => {

@@ -306,6 +306,8 @@ export function useTranscriptWheelBoundary(instance: TranscriptVirtualizer,
             const origin = startParent.getBoundingClientRect().top + (parseFloat(getComputedStyle(startParent).borderTopWidth) || 0) - viewportTop + physicalOrigin;
             if (Math.abs(initial.top - origin) <= rowEdgeTolerance(origin, window?.devicePixelRatio ?? 1)) {
               coveredUntil = Math.max(coveredUntil, origin);
+              // Both coverage bounds must use the same authenticated origin.
+              neededUntil = Math.min(destination + scroller.clientHeight, origin + total);
             }
           }
           // scrollMargin/clientHeight/scrollHeight may be integer layout reads,
